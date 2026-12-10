@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Поиск в актуальном каталоге навыков Codex для текущего профиля и проекта."""
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+
+def request(server, request_id, method, params):
+    server.stdin.write(json.dumps(dict(id=request_id, method=method, params=params)) + "\n")
+    server.stdin.flush()
+    for line in server.stdout:
+        response = json.loads(line)
+        if response.get("id") == request_id:
+            if "error" in response:
+                raise RuntimeError(response["error"]["message"])
+            return response["result"]
+    raise RuntimeError("Codex закрыл соединение до ответа")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("query", nargs="?", default="", help="имя, плагин или слова из описания")
+    parser.add_argument("--count", action="store_true", help="вывести число совпадений")
+    args = parser.parse_args()
+    with subprocess.Popen(["codex", "app-server", "--stdio"], text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
+        try:
+            request(server, 1, "initialize", {"clientInfo": {"name": "skill-index", "version": "1"}})
+            server.stdin.write('{"method":"initialized"}\n')
+            catalog = request(server, 2, "skills/list", {"cwds": [os.getcwd()]})["data"][0]
+        finally:
+            server.terminate()
+    for error in catalog["errors"]:
+        print(error, file=sys.stderr)
+    count = 0
+    for skill in catalog["skills"]:
+        name = skill["name"]
+        description = skill["description"]
+        if skill["enabled"] and args.query.casefold() in (name + " " + description).casefold():
+            count += 1
+            if not args.count:
+                print(name, description, skill["path"], sep="\t")
+    if args.count:
+        print(count)
+
+
+if __name__ == "__main__":
+    main()
