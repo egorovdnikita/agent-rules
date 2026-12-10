@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Пополняет глобальные правила (~/.agent-rules/CLAUDE.md) наблюдениями из сессий
+"""Пополняет глобальные правила (~/.agent-rules/AGENTS.md) наблюдениями из сессий
 Claude Code и Codex.
 
 Команды:
@@ -14,8 +14,7 @@ Claude Code и Codex.
   3. Вставки (<pasted_content>), системные блоки и вывод инструментов вырезаются.
   4. Сессии копятся пачкой: модель вызывается, когда набралось MIN_SIGNALS выдержек
      или самая старая ждёт дольше MAX_WAIT_H часов. Один вызов на пачку.
-  5. Claude без инструментов, MCP, плагинов и CLAUDE.md (~600 токенов накладных);
-     Codex — только запасной вариант.
+  5. Codex работает в одноразовой сессии с доступом только для чтения.
   6. Не больше DAILY_CAP вызовов в сутки.
 """
 import fcntl
@@ -33,7 +32,7 @@ HOME = os.path.expanduser("~")
 os.environ["PATH"] = os.pathsep.join([os.path.join(HOME, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin",
                                       os.environ.get("PATH", "/usr/bin:/bin")])
 ROOT = os.path.join(HOME, ".agent-rules")
-RULES = os.path.join(ROOT, "CLAUDE.md")
+RULES = os.path.join(ROOT, "AGENTS.md")
 STATE_DIR = os.path.join(ROOT, ".state")
 STATE = os.path.join(STATE_DIR, "state.json")
 LOG = os.path.join(STATE_DIR, "log.txt")
@@ -44,7 +43,7 @@ CODEX_GLOBS = [
     os.path.join(HOME, ".codex/sessions/**/rollout-*.jsonl"),
     os.path.join(HOME, "Library/Application Support/Orca/codex-accounts/*/home/sessions/**/rollout-*.jsonl"),
 ]
-CODEX_ORIGINATORS = {"codex-tui", "orca_desktop", "codex_cli_rs"}
+CODEX_ORIGINATORS = {"codex-tui", "codex_work_desktop", "orca_desktop", "codex_cli_rs"}
 
 QUIET_SEC = 120          # сессия считается закрытой, если файл не менялся 2 минуты
 MIN_SIGNALS = 3          # копить пачку, пока не наберётся столько выдержек…
@@ -53,7 +52,6 @@ DAILY_CAP = 4
 MSG_CHARS = 300
 CTX_CHARS = 200
 BATCH_CHARS = 12000
-CLAUDE_MODEL = "sonnet"
 PENDING_SECTION = "## На решение"
 OWN_EMAIL = "egorov.d.nikita@mail.ru"
 
@@ -267,37 +265,22 @@ def collect(st):
 
 def call_model(system, user):
     env = dict(os.environ, RULES_SYNC_CHILD="1")
-    cwd = tempfile.mkdtemp(prefix="rules-sync-")
     try:
-        r = subprocess.run(
-            ["claude", "-p", "--model", CLAUDE_MODEL, "--setting-sources", "", "--tools", "",
-             "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence",
-             "--system-prompt", system, "--output-format", "json"],
-            input=user, capture_output=True, text=True, timeout=300, cwd=cwd, env=env)
-        d = json.loads(r.stdout)
-        if not d.get("is_error"):
-            u = d.get("usage", {})
-            log("claude: in=%s cache=%s out=%s" % (u.get("input_tokens"), u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0), u.get("output_tokens")))
-            return d.get("result", "")
-        log("claude error: %s" % str(d.get("result"))[:200])
-    except Exception as e:
-        log("claude failed: %s" % e)
-    # запасной вариант — Codex (дороже: ~20k токенов накладных)
-    try:
-        instr = os.path.join(cwd, "instr.md")
-        out = os.path.join(cwd, "out.txt")
-        with open(instr, "w") as f:
-            f.write(system)
-        subprocess.run(
-            ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
-             "-s", "read-only", "-c", "model_reasoning_effort=low", "-c", "model_instructions_file=" + instr,
-             "-c", "project_doc_max_bytes=0", "-o", out, user],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300, cwd=cwd, env=env)
-        with open(out) as f:
-            log("codex fallback used")
-            return f.read()
-    except Exception as e:
-        log("codex failed: %s" % e)
+        with tempfile.TemporaryDirectory(prefix="rules-sync-") as cwd:
+            instr = os.path.join(cwd, "instr.md")
+            out = os.path.join(cwd, "out.txt")
+            with open(instr, "w") as f:
+                f.write(system)
+            subprocess.run(
+                ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
+                 "--ignore-rules", "-s", "read-only", "-c", 'model_reasoning_effort="low"',
+                 "-c", "model_instructions_file=" + json.dumps(instr), "-c", "project_doc_max_bytes=0",
+                 "-o", out, "-"], input=user, capture_output=True, text=True, timeout=300,
+                cwd=cwd, env=env, check=True)
+            with open(out) as f:
+                return f.read()
+    except (OSError, subprocess.SubprocessError) as e:
+        log("codex failed: %s" % type(e).__name__)
     return None
 
 
@@ -406,7 +389,7 @@ def commit(added, conflicts, sources):
     body.append("")
     body.append("Источник: " + sources)
     msg = title + "\n\n" + "\n".join(body)
-    subprocess.run(["git", "-C", ROOT, "add", "CLAUDE.md"], check=True)
+    subprocess.run(["git", "-C", ROOT, "add", "AGENTS.md"], check=True)
     r = subprocess.run(["git", "-C", ROOT, "-c", "user.name=Никита Егоров", "-c", "user.email=" + OWN_EMAIL,
                         "commit", "-q", "-m", msg], capture_output=True, text=True)
     log("commit: %s %s" % (title, r.stderr.strip()[:200]))
